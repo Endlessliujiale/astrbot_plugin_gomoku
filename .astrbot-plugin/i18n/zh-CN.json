@@ -1,0 +1,17 @@
+{
+  "metadata": {
+    "display_name": "五子棋"
+  },
+  "views": {
+    "gomoku": {
+      "title": "五子棋战绩",
+      "description": "查看她和你下过的每一局、落子记录和自战日记"
+    }
+  },
+  "pages": {
+    "gomoku": {
+      "title": "五子棋战绩",
+      "description": "查看她和你下过的每一局、落子记录和自战日记"
+    }
+  }
+}

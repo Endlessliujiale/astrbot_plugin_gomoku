@@ -1,0 +1,56 @@
+{
+  "board_size": {
+    "description": "棋盘尺寸",
+    "hint": "15 或 19，默认 15；改动后对新开的棋局生效",
+    "type": "int",
+    "default": 15
+  },
+  "ai_difficulty": {
+    "description": "AI 难度",
+    "hint": "easy=会漏防；normal=正常；hard=多算一步对手反击",
+    "type": "string",
+    "default": "normal"
+  },
+  "allow_undo": {
+    "description": "允许悔棋",
+    "hint": "开启后说“悔棋”可以撤销你和 AI 各一手",
+    "type": "bool",
+    "default": true
+  },
+  "idle_timeout_minutes": {
+    "description": "棋局闲置超时（分钟）",
+    "hint": "超过该时间没有落子的棋局会被自动清理并记为超时，0 表示不清理",
+    "type": "int",
+    "default": 30
+  },
+  "solo_enabled": {
+    "description": "自主对弈",
+    "hint": "让她在后台自己和自己的下一局，只记录结果，不发送消息",
+    "type": "bool",
+    "default": true
+  },
+  "solo_initial_delay_seconds": {
+    "description": "首次检查延迟（秒）",
+    "hint": "启动后等多久做第一次自战检查，默认 10 秒，之后每 10 分钟检查一次",
+    "type": "int",
+    "default": 10
+  },
+  "solo_daily_limit": {
+    "description": "每天自战上限",
+    "hint": "每天最多自己下几局，默认 3",
+    "type": "int",
+    "default": 3
+  },
+  "solo_probability": {
+    "description": "自战命中概率",
+    "hint": "每次检查时触发自战的概率，默认 0.25，即 25%",
+    "type": "float",
+    "default": 0.25
+  },
+  "solo_state_path": {
+    "description": "生活状态文件（可选）",
+    "hint": "填一个 JSON 文件路径，里面的 sleep_state 为 awake 时才会自战；留空表示一直醒着",
+    "type": "string",
+    "default": ""
+  }
+}

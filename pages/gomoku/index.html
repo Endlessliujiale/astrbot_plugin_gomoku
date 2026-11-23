@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>五子棋战绩</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="page">
+    <header class="hero">
+      <div>
+        <p class="eyebrow">GOMOKU</p>
+        <h1>五子棋战绩</h1>
+        <p class="sub" id="subtitle">正在读取棋局记录…</p>
+      </div>
+      <button id="refresh" class="ghost" type="button">刷新</button>
+    </header>
+
+    <section class="cards" id="cards"></section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>最近对局</h2>
+        <span class="muted" id="game-count"></span>
+      </div>
+      <div id="games" class="games">
+        <p class="empty">正在加载…</p>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>用户战绩</h2>
+        <span class="muted">按她视角统计</span>
+      </div>
+      <div class="table-wrap">
+        <table id="records">
+          <thead>
+            <tr>
+              <th>机器人</th>
+              <th>用户</th>
+              <th>她赢</th>
+              <th>她输</th>
+              <th>平局</th>
+              <th>连胜</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td colspan="6" class="empty">暂无记录</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>自战日记</h2>
+        <span class="muted">她自己和自己下的棋</span>
+      </div>
+      <div id="logs" class="logs">
+        <p class="empty">还没有自战记录</p>
+      </div>
+    </section>
+  </div>
+  <script src="./app.js"></script>
+</body>
+</html>
