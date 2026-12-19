@@ -5,12 +5,6 @@
     "type": "int",
     "default": 15
   },
-  "ai_difficulty": {
-    "description": "AI 难度",
-    "hint": "easy=会漏防；normal=正常；hard=多算一步对手反击",
-    "type": "string",
-    "default": "normal"
-  },
   "allow_undo": {
     "description": "允许悔棋",
     "hint": "开启后说“悔棋”可以撤销你和 AI 各一手",

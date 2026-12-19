@@ -27,7 +27,7 @@ class SoloRunner:
         plugin,
         store,
         data_dir,
-        choose_move,
+        pick_move,
         check_win,
         coord_label,
         initial_delay=10.0,
@@ -38,7 +38,7 @@ class SoloRunner:
         self.plugin = plugin
         self.store = store
         self.data_dir = Path(data_dir)
-        self.choose_move = choose_move
+        self.pick_move = pick_move
         self.check_win = check_win
         self.coord_label = coord_label
         self.initial_delay = max(0.0, float(initial_delay))
@@ -124,13 +124,15 @@ class SoloRunner:
 
         self._running = True
         try:
-            result = await asyncio.to_thread(self._play_game)
+            result = await self._play_game()
+            if result is None:
+                return False
             await self._write_living_memory(result)
             return True
         finally:
             self._running = False
 
-    def _play_game(self):
+    async def _play_game(self):
         size = self.plugin.size
         board = [[0] * size for _ in range(size)]
         history = []
@@ -139,13 +141,13 @@ class SoloRunner:
         winner = "draw"
         reason = "平局"
 
-        # 她执黑，对手执白且更弱
+        # 每一手都由模型自己看盘决定；两次拿不到合法坐标就放弃这局
         for step in range(size * size):
             player = 1 if step % 2 == 0 else 2
-            level = "normal" if player == 1 else "easy"
-            move = self.choose_move(board, size, player, 2 if player == 1 else 1, level)
+            move = await self.pick_move(board, player, size)
             if move is None:
-                break
+                logger.info("自战中止：模型没有给出合法落点")
+                return None
             row, col = move
             at = time.time()
             board[row][col] = player

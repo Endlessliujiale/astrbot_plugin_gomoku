@@ -1,6 +1,6 @@
 name: astrbot_plugin_gomoku
 display_name: 五子棋
-desc: 由 LLM 判断是否开局的人机五子棋，支持后台自主对弈、战绩落盘和长期记忆
-version: v1.4.0
+desc: 所有落子都由模型自己看棋盘决定的人机五子棋，支持让子、局中让手、后台自战、战绩落盘和长期记忆
+version: v1.6.0
 author: Endlessliujiale
 repo: https://github.com/Endlessliujiale/astrbot_plugin_gomoku

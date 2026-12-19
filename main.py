@@ -8,15 +8,18 @@
 
 实现要点：
 - 每个群/私聊一局，状态只存在内存里，AstrBot 重启后清空
-- AI 使用启发式棋型评分（活四、冲四、活三…），不调用 LLM，不花 token
+- 人机对局里她（白棋）的每一手都由 LLM 自己看棋盘决定，通过 gomoku_ai_move
+  工具落子；函数只校验坐标、判胜负、渲染棋盘，绝不替她选点
 - 棋盘用 Pillow 画成图片，避免 QQ 等平台文本表格错位
 - 对局写入 sqlite（games / records），结束、认输、超时都会落盘
-- 后台自主对弈：她独处时自己跟自己下一局，只记录结果，不发消息
+- 后台自主对弈：她独处时自己跟自己下一局，每一手同样由模型看盘选点，
+  只记录结果，不发消息
 - 每次 LLM 请求把“她自己下过的棋”写进 system prompt，供人格回忆
 """
 
 import asyncio
 import hashlib
+import json
 import logging
 import random
 import re
@@ -89,21 +92,6 @@ RESTART_LINES = (
     "行，重新来。你先。",
     "好，摆新的。你执黑。",
 )
-AI_MOVE_LINES = (
-    "我下 {coord}，该你了。",
-    "{coord}。轮到你了。",
-    "那我走 {coord}，该你。",
-)
-WIN_LINES = (
-    "你赢了，五子连珠。",
-    "这局你赢了。",
-    "行啊，这局我拦不住，你赢了。",
-)
-LOSE_LINES = (
-    "我赢了。",
-    "五子连珠，这局归我。",
-    "这局我拿下了，再来一盘？",
-)
 UNDO_LINES = (
     "行，悔一手。该你了。",
     "好，退回去。该你了。",
@@ -127,40 +115,6 @@ def extract_coord(text, size):
     return None
 
 # (棋型, 分值)，'1'=自己，'0'=空位，'2'=对手或墙
-PATTERNS = (
-    ("11111", 5_000_000),
-    ("011110", 500_000),  # 活四
-    ("011112", 60_000),  # 冲四
-    ("211110", 60_000),
-    ("11011", 60_000),
-    ("10111", 60_000),
-    ("11101", 60_000),
-    ("011100", 25_000),  # 活三
-    ("001110", 25_000),
-    ("010110", 25_000),
-    ("011010", 25_000),
-    ("001112", 3_000),  # 眠三
-    ("211100", 3_000),
-    ("010112", 3_000),
-    ("211010", 3_000),
-    ("011012", 3_000),
-    ("210110", 3_000),
-    ("10011", 3_000),
-    ("11001", 3_000),
-    ("10101", 3_000),
-    ("001100", 1_200),  # 活二
-    ("010100", 1_000),
-    ("001010", 1_000),
-    ("000112", 100),  # 眠二
-    ("211000", 100),
-    ("001012", 100),
-    ("210100", 100),
-    ("010012", 100),
-    ("210010", 100),
-    ("10001", 100),
-)
-
-
 @dataclass
 class Game:
     size: int
@@ -179,6 +133,11 @@ class Game:
     recorded: bool = False
     move_times: list = field(default_factory=list)
     umo: str = ""
+    handicap: int = 0  # 让子：开局用户先连下这么多手，AI 不动
+    undo_used: bool = False  # 本局是否已经悔过棋（每局只许一次）
+    extra_turns: int = 0  # 局中“让一手”：还欠用户几次连下
+    skip_ai_once: bool = False  # 这一手之后跳过 AI 应手（让手生效中）
+    grants_used: int = 0  # 本局已经放过几次水（她自己决定，最多 3 次）
 
 
 def cn_num(value):
@@ -232,153 +191,45 @@ def check_win(board, size, row, col, player):
     return False
 
 
-def candidate_moves(board, size, distance=2):
-    stones = [
-        (row, col)
-        for row in range(size)
-        for col in range(size)
-        if board[row][col] != EMPTY
-    ]
-    if not stones:
-        # 空盘：在中心附近随机取点，避免每局第一手都落在同一个位置
-        center = size // 2
-        span = 2 if size >= 15 else 1
-        pool = [
-            (center + dr, center + dc)
-            for dr in range(-span, span + 1)
-            for dc in range(-span, span + 1)
-            if in_bounds(center + dr, center + dc, size)
-        ]
-        random.shuffle(pool)
-        return pool
-    seen = set()
-    for row, col in stones:
-        for dr in range(-distance, distance + 1):
-            for dc in range(-distance, distance + 1):
-                rr, cc = row + dr, col + dc
-                if in_bounds(rr, cc, size) and board[rr][cc] == EMPTY:
-                    seen.add((rr, cc))
-    if not seen:
-        return [
-            (row, col)
-            for row in range(size)
-            for col in range(size)
-            if board[row][col] == EMPTY
-        ]
-    return list(seen)
+def turn_of(game):
+    """人执黑先手；让子阶段用户先连下，局中让手时也继续归用户。"""
+    if handicap_left(game) > 0:
+        return HUMAN
+    if not game.history:
+        return HUMAN
+    last = game.history[-1][2]
+    if last == HUMAN and getattr(game, "skip_ai_once", False):
+        return HUMAN
+    return AI if last == HUMAN else HUMAN
 
 
-def _line_for(board, size, row, col, dr, dc, player, radius=4):
-    """以 (row, col) 落子为中心，取一条 9 格的相对棋型串。"""
-    chars = []
-    for offset in range(-radius, radius + 1):
-        rr, cc = row + dr * offset, col + dc * offset
-        if offset == 0:
-            chars.append("1")
-        elif in_bounds(rr, cc, size):
-            value = board[rr][cc]
-            if value == player:
-                chars.append("1")
-            elif value == EMPTY:
-                chars.append("0")
-            else:
-                chars.append("2")
-        else:
-            chars.append("2")
-    return "".join(chars), radius
+def human_stones(game):
+    return sum(1 for _row, _col, player in game.history if player == HUMAN)
 
 
-def _line_score(line, center):
-    total = 0
-    for pattern, value in PATTERNS:
-        start = 0
-        while True:
-            index = line.find(pattern, start)
-            if index == -1:
-                break
-            if index <= center < index + len(pattern):
-                if value >= 5_000_000:
-                    return value
-                total += value
-                break
-            start = index + 1
-    return total
+def handicap_left(game):
+    """开局让子还剩几手归用户（开局最多 4，局中追加最多 8）。"""
+    try:
+        handicap = max(0, min(8, int(getattr(game, "handicap", 0) or 0)))
+    except (TypeError, ValueError):
+        handicap = 0
+    return max(0, handicap - human_stones(game))
 
 
-def evaluate_point(board, size, row, col, player):
-    total = 0
-    for dr, dc in DIRECTIONS:
-        line, center = _line_for(board, size, row, col, dr, dc, player)
-        total += _line_score(line, center)
-    return total
-
-
-def choose_move_for(board, size, player, opponent, difficulty="normal"):
-    """给指定一方选点；自对弈时两侧都走这个函数。"""
-    moves = candidate_moves(board, size)
-    if not moves:
-        return None
-
-    scored = []
-    for row, col in moves:
-        attack = evaluate_point(board, size, row, col, player)
-        defense = evaluate_point(board, size, row, col, opponent)
-        scored.append(
-            {
-                "row": row,
-                "col": col,
-                "attack": attack,
-                "defense": defense,
-                "score": attack,
-            }
+def board_text_from(board, size):
+    """把局面画成纯文本给 LLM 看，落点完全由它自己判断。"""
+    symbols = {EMPTY: "·", HUMAN: "●", AI: "○"}
+    lines = ["    " + " ".join(COLUMN_LABELS[index] for index in range(size))]
+    for row in range(size):
+        cells = " ".join(
+            symbols.get(board[row][col], "·") for col in range(size)
         )
-
-    # 能直接连五就先赢，任何难度都执行
-    for item in scored:
-        if item["attack"] >= 5_000_000:
-            return item["row"], item["col"]
-
-    weight = {"easy": 0.55, "normal": 0.9, "hard": 1.0}.get(difficulty, 0.9)
-    for item in scored:
-        item["score"] = item["attack"] + item["defense"] * weight
-    scored.sort(key=lambda item: item["score"], reverse=True)
-
-    if difficulty == "easy":
-        # 从前 5 个里随机，给对手留出漏防和翻盘空间
-        pick = random.choice(scored[: min(5, len(scored))])
-        return pick["row"], pick["col"]
-
-    if difficulty == "hard":
-        # 多算一步：走完之后看对手最强反击，避免送活四
-        best = None
-        for item in scored[:8]:
-            board[item["row"]][item["col"]] = player
-            threat = 0
-            for row, col in candidate_moves(board, size):
-                threat = max(threat, evaluate_point(board, size, row, col, opponent))
-            board[item["row"]][item["col"]] = EMPTY
-            value = item["score"] - threat * 0.6
-            if best is None or value > best[0]:
-                best = (value, item["row"], item["col"])
-        return best[1], best[2]
-
-    # normal：分数接近时随机，避免同一局面永远走同一步
-    top = scored[: min(3, len(scored))]
-    if len(top) > 1:
-        best_score = top[0]["score"] or 1
-        for item in top:
-            # 越接近最优，扰动越小；叠加少量随机把同分项打散
-            item["jittered"] = (
-                item["score"] * random.uniform(0.82, 1.12)
-                + random.random() * best_score * 0.06
-            )
-        top.sort(key=lambda x: x["jittered"], reverse=True)
-    return top[0]["row"], top[0]["col"]
+        lines.append(f"{row + 1:>2}  {cells}")
+    return "\n".join(lines)
 
 
-def choose_move(board, size, difficulty="normal"):
-    """人机对局：她执白，用户执黑。"""
-    return choose_move_for(board, size, AI, HUMAN, difficulty)
+def board_text(game):
+    return board_text_from(game.board, game.size)
 
 
 def _font(size):
@@ -521,8 +372,8 @@ def _to_bool(value, default=True):
 @register(
     PLUGIN_NAME,
     "Endlessliujiale",
-    "由 LLM 判断是否开局的人机五子棋，支持后台自主对弈、战绩落盘和长期记忆",
-    "1.4.0",
+    "所有落子都由模型自己看棋盘决定的人机五子棋，支持后台自战、战绩落盘和长期记忆",
+    "1.5.0",
 )
 class GomokuPlugin(Star):
     def __init__(self, context: Context, config: dict = None):
@@ -534,14 +385,6 @@ class GomokuPlugin(Star):
         except (TypeError, ValueError):
             size = 15
         self.size = size if size in (15, 19) else 15
-
-        difficulty = str(conf.get("ai_difficulty") or "normal").strip().lower()
-        difficulty = {"简单": "easy", "普通": "normal", "困难": "hard"}.get(
-            difficulty, difficulty,
-        )
-        self.difficulty = (
-            difficulty if difficulty in ("easy", "normal", "hard") else "normal"
-        )
 
         self.allow_undo = _to_bool(conf.get("allow_undo"), True)
         try:
@@ -608,7 +451,7 @@ class GomokuPlugin(Star):
                 plugin=self,
                 store=self.store,
                 data_dir=self.data_dir,
-                choose_move=choose_move_for,
+                pick_move=self.llm_pick_move,
                 check_win=check_win,
                 coord_label=coord_label,
                 initial_delay=self.solo_initial_delay,
@@ -617,6 +460,44 @@ class GomokuPlugin(Star):
                 state_path=self.solo_state_path or None,
             )
         self._solo_runner.start()
+
+    async def llm_pick_move(self, board, player, size):
+        """后台自战也由模型自己看盘选点；拿不到合法落点就跳过，不退回本地棋力。"""
+        context = getattr(self, "context", None)
+        if context is None:
+            return None
+        try:
+            provider = context.get_using_provider()
+        except Exception:
+            logger.exception("自战获取对话模型失败")
+            return None
+        if provider is None:
+            logger.info("没有可用的对话模型，跳过这次自战")
+            return None
+        side = "黑" if player == BLACK else "白"
+        prompt = (
+            f"你在自己跟自己下{size}路五子棋，这一手你执{side}。\n"
+            "当前棋盘（●=黑子，○=白子，·=空位；左侧是行号，顶部是列标）：\n"
+            f"{board_text_from(board, size)}\n"
+            "只回复你要落子的坐标，例如 H8，不要解释，不要加标点。"
+        )
+        for _ in range(2):
+            try:
+                response = await provider.text_chat(
+                    prompt=prompt,
+                    session_id=uuid.uuid4().hex,
+                    system_prompt="你在独自下五子棋。只输出一个坐标。",
+                    persist=False,
+                )
+            except Exception:
+                logger.exception("自战请求模型失败")
+                return None
+            text = getattr(response, "completion_text", "") or ""
+            point = extract_coord(text, size)
+            if point is not None and board[point[0]][point[1]] == EMPTY:
+                return point
+            logger.info("自战模型给出无效落点：%s", text[:80])
+        return None
 
     # ---------- 对话入口 ----------
 
@@ -654,38 +535,57 @@ class GomokuPlugin(Star):
         return self.games.get(event.unified_msg_origin)
 
     async def _send_board_message(self, event, game, note="", text=""):
-        path = self._render_path(event.unified_msg_origin)
+        path = self._render_path(event.unified_msg_origin, unique=True)
         render_board(game, clean_line(self._status(game, note)), path)
         parts = []
         if text:
             parts.append(Comp.Plain(clean_line(text)))
         parts.append(Comp.Image(file=path.resolve().as_posix()))
-        await event.send(MessageChain(parts))
+        try:
+            await event.send(MessageChain(parts))
+        except Exception:
+            logger.exception("棋盘图片发送失败")
+        self._prune_boards()
 
     @filter.llm_tool(name="gomoku_start")
-    async def gomoku_start_tool(self, event: AstrMessageEvent):
-        """开始一局五子棋。只有用户明确邀请你下棋时才调用；如果只是提到五子棋、介绍功能，不要调用。"""
+    async def gomoku_start_tool(self, event: AstrMessageEvent, handicap: int = 0):
+        """开始一局五子棋。只有用户明确邀请你下棋时才调用；如果只是提到五子棋、介绍功能，不要调用。
+
+        Args:
+            handicap(int): 让子数 0-4，默认 0。用户要求让先、让子时传，用户会先连下这么多手，你不用落子
+        """
         key = event.unified_msg_origin
+        try:
+            handicap = max(0, min(4, int(handicap or 0)))
+        except (TypeError, ValueError):
+            handicap = 0
         async with self.lock:
             self._purge_expired()
             game = self.games.get(key)
             if game and not game.over:
-                await self._send_board_message(
-                    event, game, "当前局面", "已经有一局了，先下完这局吧。",
-                )
-                return "已经有一局，棋盘已发。"
-            game = self._new_game(event)
+                await self._send_board_message(event, game, "当前局面")
+                return "已经有一局，棋盘已发。用你自己的话告诉对方先下完这局。"
+            game = self._new_game(event, handicap=handicap)
             self.games[key] = game
-            line = random.choice(START_LINES)
-            await self._send_board_message(event, game, "新局开始", line)
-        return "新局已开始，棋盘已发。用户执黑先手。请自然接一句，不要重复规则。"
+            await self._send_board_message(event, game, "新局开始")
+        if handicap:
+            return (
+                f"新局已开始，棋盘已发。用户执黑，让 {handicap} 子："
+                f"用户先连下 {handicap} 手，这 {handicap} 手你都不要落子，"
+                "等让子下完才轮到你。用你自己的话开场，不要重复规则。"
+            )
+        return "新局已开始，棋盘已发。用户执黑先手。用你自己的话开场，不要重复规则。"
 
-    @filter.llm_tool(name="gomoku_move")
-    async def gomoku_move_tool(self, event: AstrMessageEvent, coord: str):
-        """在五子棋对局里替用户落子。只有用户给出坐标或明确说“下这里”时调用。
+    @filter.llm_tool(name="gomoku_let_user_move")
+    async def gomoku_let_user_move_tool(self, event: AstrMessageEvent, count: int = 1):
+        """你决定放水时调用：让用户多连下几手，你隔一手才应，顺便可以嘲讽他。
+
+        这是你自己的决定，不需要他开口：你觉得自己领先太多、心情不错想逗他，
+        或者他刚被你压得没脾气，都可以主动让一手；不想让就完全不调用。
+        每局最多让 3 次，让完记得用你自己的语气说一句风凉话，别解释机制。
 
         Args:
-            coord(string): 坐标，例如 H8、8,8 或 8 8
+            count(int): 让几手，1-3，默认 1
         """
         key = event.unified_msg_origin
         async with self.lock:
@@ -693,18 +593,128 @@ class GomokuPlugin(Star):
             if not game or game.over:
                 return "现在没有进行中的对局。"
             if str(event.get_sender_id()) != game.human_id:
-                return "这局不是你开的，不能替你落子。"
+                return "这局不是你开的，不能替他加让手。"
+            if game.grants_used >= 3:
+                return (
+                    "这局已经让过他三次了，够意思了，剩下的认真下。"
+                    "别解释这条限制，用你自己的话说一句就行。"
+                )
+            note = self._grant_extra_turns(game, count)
+            await self._send_board_message(event, game, "让手中")
+        return note + "棋盘已发。用你自己的话嘲讽他一句，不要解释机制。"
+
+    @filter.llm_tool(name="gomoku_move")
+    async def gomoku_move_tool(self, event: AstrMessageEvent, coord: str):
+        """替用户在他自己的回合落黑子。用户给出坐标时才调用。落子后你必须立刻调用 gomoku_ai_move，自己看棋盘决定你的白棋下在哪。
+
+        Args:
+            coord(string): 用户要下的坐标，例如 H8、8,8 或 8 8
+        """
+        key = event.unified_msg_origin
+        async with self.lock:
+            game = self.games.get(key)
+            if not game or game.over:
+                return "现在没有进行中的对局。"
+            if str(event.get_sender_id()) != game.human_id:
+                return "这局不是你开的，不能替他落子。"
+            if turn_of(game) != HUMAN:
+                return (
+                    "现在轮到你（白棋）落子，不是用户的回合。"
+                    "请先调用 gomoku_ai_move，自己看棋盘选一个空位。"
+                )
             point = extract_coord(coord, game.size)
             if point is None:
-                return "坐标没看懂，用 H8、8,8 或 8 8。"
-            before = len(game.history)
-            self._handle_move(event, game, point)
-            if len(game.history) <= before:
-                return self._last_reply_text or "这一步下不了。"
-            await self._send_board_message(event, game, "当前局面")
-            if game.over:
-                return f"这局结束了：{self._last_reply_text}。棋盘已发。"
-        return "落子完成，棋盘已发。请自然接一句，不要重复坐标。"
+                return "坐标没看懂，让用户用 H8、8,8 或 8 8 这种写法。"
+            where = coord_label(game.size, *point)
+            status = self._place_stone(game, point, HUMAN)
+            if status == "invalid":
+                return f"{where} 已经有棋子，请让用户换一个位置。"
+            if status == "win":
+                self._finish_game(game, "human", "五连", "你连成五子，赢了")
+                await self._send_board_message(event, game, f"用户下 {where}")
+                return (
+                    f"用户在 {where} 连成五子，这局结束了，不要调用 gomoku_ai_move。"
+                    "棋盘已发。"
+                )
+            if status == "draw":
+                self._finish_game(game, "draw", "平局", "棋盘下满，平局")
+                await self._send_board_message(event, game, f"用户下 {where}")
+                return "用户在落子后棋盘下满，这局平局，不要调用 gomoku_ai_move。"
+            if turn_of(game) == HUMAN:
+                left = handicap_left(game)
+                if left > 0:
+                    return (
+                        f"用户（黑）下在 {where}。这是让子局，用户还要连下 "
+                        f"{left} 手，你不用落子，等用户继续报坐标。\n"
+                        f"当前棋盘：\n{board_text(game)}"
+                    )
+                return (
+                    f"用户（黑）下在 {where}。这一手之后还让着他，用户接着再下一手，"
+                    "你不用落子，等他报下一个坐标；等他下完这一手才轮到你。\n"
+                    f"当前棋盘：\n{board_text(game)}"
+                )
+            return (
+                f"用户（黑）下在 {where}。现在轮到你（白）。\n"
+                "当前棋盘（●=用户黑子，○=你的白子，·=空位；左侧是行号，顶部是列标）：\n"
+                f"{board_text(game)}\n"
+                "你自己看棋盘决定落点：能连五就连五，否则先堵对方的四连、活三。"
+                "决定后立刻调用 gomoku_ai_move，把你选的坐标作为 coord 传进去，"
+                "那颗白子就会真的落到盘上，也会画进棋盘图里。"
+                "落点必须由你判断，不要只在回复文字里说坐标却不去落子。"
+                "盘面是给你自己判断用的，不要整盘复述给用户。"
+            )
+
+    @filter.llm_tool(name="gomoku_ai_move")
+    async def gomoku_ai_move_tool(self, event: AstrMessageEvent, coord: str):
+        """轮到你（白棋）落子时调用。落哪里完全由你自己看棋盘决定，这里只负责把你报的坐标放到盘上。
+
+        Args:
+            coord(string): 你决定落子的坐标，例如 H8、8,8 或 8 8
+        """
+        key = event.unified_msg_origin
+        async with self.lock:
+            game = self.games.get(key)
+            if not game or game.over:
+                return "现在没有进行中的对局。"
+            if turn_of(game) != AI:
+                return "现在不是你的回合（用户还在下让手），等用户落子。"
+            point = extract_coord(coord, game.size)
+            if point is None:
+                return (
+                    "这个坐标没看懂，请换成 H8、8,8 或 8 8 的写法重新调用。\n"
+                    f"当前棋盘：\n{board_text(game)}"
+                )
+            where = coord_label(game.size, *point)
+            status = self._place_stone(game, point, AI)
+            if status == "invalid":
+                return (
+                    f"{where} 已经有棋子，换一个空位重新调用。\n"
+                    f"当前棋盘：\n{board_text(game)}"
+                )
+            if status == "win":
+                self._finish_game(game, "her", "五连", "AI 连成五子，你输了")
+                await self._send_board_message(event, game, f"你下 {where}")
+                return (
+                    f"你这手落在 {where}，连成五子，这局你赢了。棋盘已经发出去。"
+                    f"用你自己的话说一句收尾，可以得意一点，嘲讽他两句也行，"
+                    f"提坐标只能提 {where}，不要说是别人替你下的。"
+                )
+            if status == "draw":
+                self._finish_game(game, "draw", "平局", "棋盘下满，平局")
+                await self._send_board_message(event, game, f"你下 {where}")
+                return (
+                    f"你这手落在 {where}，棋盘下满，平局。棋盘已经发出去。"
+                    "用你自己的话说一句收尾。"
+                )
+            await self._send_board_message(event, game, f"你下 {where}")
+            return (
+                f"你这手落在 {where}，棋盘已经发出去。"
+                f"这一手是你自己看盘选定的。现在用你自己的话回一句，"
+                f"如果提坐标只能提 {where}，不要编别的落点，"
+                "也不要说成是别人替你下的。"
+                "如果你觉得这盘赢面很大，或者心情好想逗他，可以顺口嘲讽一句，"
+                "也可以自己决定要不要放他一两手（gomoku_let_user_move）；不想让就不让。"
+            )
 
     @filter.llm_tool(name="gomoku_board")
     async def gomoku_board_tool(self, event: AstrMessageEvent):
@@ -713,7 +723,14 @@ class GomokuPlugin(Star):
         if not game:
             return "现在没有对局。"
         await self._send_board_message(event, game, "当前局面")
-        return "棋盘已发。"
+        if turn_of(game) == AI:
+            return (
+                "棋盘已发，图上的局面就是真实局面。"
+                "现在轮到你落子，你自己选点，调用 gomoku_ai_move 把坐标落到盘上。"
+            )
+        if handicap_left(game) == 0 and game.skip_ai_once:
+            return "棋盘已发。现在是用户的让手回合，他还能再下一手，你先别落子。"
+        return "棋盘已发，图上的局面就是真实局面。现在轮到用户落子。"
 
     @filter.llm_tool(name="gomoku_undo")
     async def gomoku_undo_tool(self, event: AstrMessageEvent):
@@ -874,6 +891,7 @@ class GomokuPlugin(Star):
         try:
             game = self.games.get(event.unified_msg_origin)
             facts = self._memory_facts(event, game)
+            body = self._body_hint()
             marker_open = "[GOMOKU-MEMORY]"
             marker_close = "[/GOMOKU-MEMORY]"
             prompt = req.system_prompt or ""
@@ -886,14 +904,24 @@ class GomokuPlugin(Star):
             memory = (
                 f"{marker_open} 你的五子棋记忆：{facts} "
                 "这些都是你亲身经历的。别人问起下棋时，用第一人称自然地说，"
-                "可以带一点自己的情绪，也可以顺势邀对方下一局；"
-                "你就是下棋的人，不要否认自己下过棋或正在下棋，"
-                "只用你自己的感受和记忆来说，不要解释背后怎么算的。"
-                "只有当对方明确邀请你下棋或给出落子坐标时，才使用下棋工具；"
+                "可以带一点自己的情绪，也可以顺势邀对方下一局。"
+                "棋盘上的白棋全是你自己看盘面挑的落点：你报出坐标，那颗子就真的落到盘上、"
+                "也真的画进棋盘图里。不是别人替你选点，也不是别人替你下。"
+                "不要说自己没碰过棋盘，不要说落点是别处给的。"
+                "别人问是谁在下，就说是你自己在下。"
+                "绝对不要对用户提函数、插件、程序、代码、工具、算法这些词，"
+                "也不要解释落子是怎么被执行的。"
+                "要不要放水完全由你自己决定：你领先很多、心情好、想逗他玩的时候，"
+                "可以主动调用 gomoku_let_user_move 让他多连下一两手，再顺口嘲讽他；"
+                "你不想让、想认真赢、或者他惹你不高兴，就一步不让，也不用跟他解释。"
+                "每局最多让三次，让了就别拿这个当输棋的借口。"
+                + (f"你现在的身体状态：{body}。" if body else "")
+                + " 只有当对方明确邀请你下棋或给出落子坐标时，才去落子或开局；"
                 "如果只是提到五子棋、介绍功能，不要自动开局。"
+                "但如果记忆里写着“现在轮到你落子”，无论对方这句话有没有提棋，"
+                "都先调用 gomoku_ai_move 把你这手落下去，落点自己选。"
                 f" {marker_close}"
             )
-            memory = clean_line(memory)
             req.system_prompt = f"{prompt}\n\n{memory}" if prompt else memory
         except Exception as exc:
             logger.debug("注入棋局记忆失败: %s", exc)
@@ -923,10 +951,19 @@ class GomokuPlugin(Star):
         if game.last_move:
             who = "你" if game.history and game.history[-1][2] == AI else "对方"
             last = f"最近一手是{who}下的{coord_label(game.size, *game.last_move)}。"
-        return (
+        head = (
             f"你现在正和对方下{game.size}路五子棋，你执白，已经走了"
-            f"{len(game.history)}手。{last}现在轮到对方落子。"
+            f"{len(game.history)}手。{last}"
         )
+        if turn_of(game) == AI:
+            return (
+                f"{head}现在轮到你落子。当前棋盘（●=对方黑子，○=你的白子，"
+                f"·=空位；左侧是行号，顶部是列标）：\n{board_text(game)}\n"
+                "你自己挑一个空位，把坐标交给 gomoku_ai_move 落到盘上，落点完全由你决定。"
+                "这一步是你亲手下的，别说是别人替你走的。"
+                "盘面是给你自己判断用的，不要整盘复述给用户。"
+            )
+        return f"{head}现在轮到对方落子，你先不要动。"
 
     def _recent_human_memory(self, event):
         if self.store is None:
@@ -1043,6 +1080,12 @@ class GomokuPlugin(Star):
             )
         if any(word in text for word in ("悔棋", "撤销")):
             return self._handle_undo(event, game)
+        if any(word in text for word in ("让一手", "让我一手", "再让我", "多让我")):
+            before = game.grants_used
+            note = self._grant_extra_turns(game, 1)
+            if game.grants_used == before:
+                return self._image_reply(event, game, "当前局面", note)
+            return self._image_reply(event, game, "让手中", note)
         if any(word in text for word in ("认输", "投降", "不玩了", "不下了")):
             return self._handle_resign(event, game)
         if any(word in text for word in ("棋盘", "看盘")):
@@ -1054,12 +1097,18 @@ class GomokuPlugin(Star):
 
         point = extract_coord(text, game.size)
         if point is not None:
-            return self._handle_move(event, game, point)
+            # 落子一律走 LLM 工具，由她自己看棋盘走，命令入口不替她落子
+            if turn_of(game) == AI:
+                return self._text_reply(
+                    event, "正等我想这手。直接跟我说话就行，我看一眼棋盘就走。",
+                )
+            return self._text_reply(
+                event, "落子直接发坐标跟我说就行，不用带 /五子棋，我会自己看棋盘走。",
+            )
 
         if "五子棋" in text or "下棋" in text:
-            return self._image_reply(
-                event, game, "当前局面", "正下着呢，轮到你，报个坐标就行。",
-            )
+            note = "轮到你，报个坐标就行。" if turn_of(game) == HUMAN else "正等我想这手。"
+            return self._image_reply(event, game, "当前局面", note)
         return None
 
     def _is_start_request(self, text):
@@ -1080,8 +1129,12 @@ class GomokuPlugin(Star):
 
     # ---------- 具体动作 ----------
 
-    def _new_game(self, event):
+    def _new_game(self, event, handicap=0):
         size = self.size
+        try:
+            handicap = max(0, min(4, int(handicap or 0)))
+        except (TypeError, ValueError):
+            handicap = 0
         return Game(
             size=size,
             human_id=str(event.get_sender_id()),
@@ -1089,96 +1142,142 @@ class GomokuPlugin(Star):
             board=[[EMPTY] * size for _ in range(size)],
             bid=str(event.get_self_id() or "default"),
             umo=str(event.unified_msg_origin or ""),
+            handicap=handicap,
         )
 
-    def _handle_move(self, event, game, point):
-        if game.over:
-            return self._image_reply(
-                event, game, "本局已结束", "这局已经结束了，说声“重开”就来新的。",
-            )
-        if str(event.get_sender_id()) != game.human_id:
-            return self._text_reply(
-                event,
-                "这局不是你开的，不能替你落子。想看就说“棋盘”。",
-            )
-        if point is None:
-            last_column = COLUMN_LABELS[self.size - 1]
-            return self._text_reply(
-                event,
-                f"坐标没看懂。用 H8、8,8 或 8 8 这种写法"
-                f"（列 A–{last_column}，行 1–{self.size}）。",
-            )
-
+    def _place_stone(self, game, point, player):
+        """只落一颗子；返回 win / draw / ok / invalid，不替任何一方选点。"""
         row, col = point
-        if game.board[row][col] != EMPTY:
-            return self._text_reply(
-                event, f"{coord_label(game.size, row, col)} 已经有棋子了，换一个位置。",
-            )
-
-        game.board[row][col] = HUMAN
-        game.history.append((row, col, HUMAN))
+        if not in_bounds(row, col, game.size) or game.board[row][col] != EMPTY:
+            return "invalid"
+        game.board[row][col] = player
+        game.history.append((row, col, player))
         game.move_times.append(time.time())
         game.last_move = (row, col)
         game.updated_at = time.time()
-        note = f"你下 {coord_label(game.size, row, col)}"
-
-        if check_win(game.board, game.size, row, col, HUMAN):
-            self._finish_game(game, "human", "五连", "你连成五子，赢了")
-            return self._image_reply(
-                event, game, note, random.choice(WIN_LINES),
-            )
-
+        if player == HUMAN:
+            # 局中让手：这一手之后还欠用户一手，就先跳过 AI 的应手
+            if game.extra_turns > 0:
+                game.extra_turns -= 1
+                game.skip_ai_once = True
+            elif game.skip_ai_once:
+                game.skip_ai_once = False
+        if check_win(game.board, game.size, row, col, player):
+            return "win"
         if len(game.history) >= game.size * game.size:
-            self._finish_game(game, "draw", "平局", "棋盘下满，平局")
-            return self._image_reply(event, game, note, "棋盘下满了，平局。")
+            return "draw"
+        return "ok"
 
-        ai_move = choose_move(game.board, game.size, self.difficulty)
-        if ai_move is None:
-            self._finish_game(game, "draw", "平局", "棋盘下满，平局")
-            return self._image_reply(event, game, note, "棋盘下满了，平局。")
+    def _grant_extra_turns(self, game, count=1):
+        """局中让手：让他接下来多连下 count 手，AI 隔一手才应。
 
-        ai_row, ai_col = ai_move
-        game.board[ai_row][ai_col] = AI
-        game.history.append((ai_row, ai_col, AI))
-        game.move_times.append(time.time())
-        game.last_move = (ai_row, ai_col)
+        还在让子阶段时，直接并进让子手数，效果一样但不会把回合算乱。
+        """
+        if game.grants_used >= 3:
+            return "这局已经让过他三次了，够意思了，剩下的认真下。"
+        try:
+            count = int(count)
+        except (TypeError, ValueError):
+            count = 1
+        count = max(1, min(3, count))
+        game.grants_used += 1
         game.updated_at = time.time()
-        note += f"，AI 下 {coord_label(game.size, ai_row, ai_col)}"
-
-        if check_win(game.board, game.size, ai_row, ai_col, AI):
-            self._finish_game(game, "her", "五连", "AI 连成五子，你输了")
-            return self._image_reply(
-                event, game, note, random.choice(LOSE_LINES),
+        if handicap_left(game) > 0:
+            game.handicap = min(8, game.handicap + count)
+            return (
+                f"让子又加了 {count} 手，用户还要连下 {handicap_left(game)} 手，"
+                "你不用落子。"
             )
-
-        if len(game.history) >= game.size * game.size:
-            self._finish_game(game, "draw", "平局", "棋盘下满，平局")
-            return self._image_reply(event, game, note, "棋盘下满了，平局。")
-
-        return self._image_reply(
-            event, game, note,
-            random.choice(AI_MOVE_LINES).format(
-                coord=coord_label(game.size, ai_row, ai_col),
-            ),
+        game.extra_turns = min(5, game.extra_turns + count)
+        return (
+            f"让了他 {count} 手：他接下来可以连下 {count + 1} 手，"
+            "这期间你都不要落子，等让手用完再轮到你应手。"
         )
+
+    def _body_hint(self):
+        """她此刻的身体状态，用来判断有没有心情放水（读不到就当没有）。"""
+        now = time.time()
+        cached = getattr(self, "_body_cache", None)
+        if cached and now - cached[0] < 60:
+            return cached[1]
+        text = ""
+        try:
+            base = Path(StarTools.get_data_dir(PLUGIN_NAME)).parent
+            candidates = [
+                base / "humanoid_core" / "state.json",
+                base / "astrbot_plugin_humanoid_core" / "state.json",
+            ]
+            path = next((p for p in candidates if p.is_file()), candidates[0])
+            state = json.loads(path.read_text(encoding="utf-8"))
+
+            def find_soma(obj):
+                if isinstance(obj, dict):
+                    if isinstance(obj.get("soma"), dict):
+                        return obj
+                    for value in obj.values():
+                        found = find_soma(value)
+                        if found is not None:
+                            return found
+                elif isinstance(obj, list):
+                    for item in obj:
+                        found = find_soma(item)
+                        if found is not None:
+                            return found
+                return None
+
+            role = find_soma(state)
+            if role:
+                soma = role.get("soma") or {}
+                parts = ["困得不行" if soma.get("sleep_state") == "asleep" else "醒着"]
+                hunger = soma.get("hunger")
+                if isinstance(hunger, (int, float)):
+                    if hunger > 70:
+                        parts.append("很饿")
+                    elif hunger > 50:
+                        parts.append("有点饿")
+                    else:
+                        parts.append("肚子不饿")
+                discomfort = soma.get("discomfort")
+                if isinstance(discomfort, (int, float)) and discomfort > 45:
+                    parts.append("身上不太舒服")
+                energy = role.get("energy")
+                if isinstance(energy, (int, float)) and energy < 30:
+                    parts.append("体力不太够")
+                text = "、".join(parts)
+        except (OSError, ValueError, TypeError):
+            text = ""
+        self._body_cache = (now, text)
+        return text
 
     def _handle_undo(self, event, game):
         if not self.allow_undo:
             return self._text_reply(event, "悔棋已经在设置里关掉了。")
         if game.over:
             return self._text_reply(event, "本局已经结束，不能悔棋。")
-        if len(game.history) < 2:
+        if game.undo_used:
+            return self._text_reply(
+                event, "这局已经悔过一次了，一局只能悔一次。要重新摆就说“重开”。"
+            )
+        if not game.history:
             return self._text_reply(event, "还没有可以悔的棋。")
 
-        for _ in range(2):
+        # 一直退到又轮到用户落子：她在等 → 撤她一手和用户一手，
+        # 等她在想 → 只撤用户这一手；让子阶段就逐步退用户的子。
+        steps = 0
+        while game.history and steps < 2:
             row, col, _player = game.history.pop()
             game.board[row][col] = EMPTY
             if game.move_times:
                 game.move_times.pop()
+            steps += 1
+            if turn_of(game) == HUMAN:
+                break
         game.last_move = (
             (game.history[-1][0], game.history[-1][1]) if game.history else None
         )
         game.updated_at = time.time()
+        game.skip_ai_once = False
+        game.undo_used = True
         return self._image_reply(
             event, game, "已悔棋", random.choice(UNDO_LINES),
         )
@@ -1298,7 +1397,13 @@ class GomokuPlugin(Star):
         if game.over:
             head = game.end_reason or "本局已结束"
         else:
-            head = f"第 {len(game.history) + 1} 手，轮到你"
+            who = "轮到我" if turn_of(game) == AI else "轮到你"
+            head = f"第 {len(game.history) + 1} 手，{who}"
+            left = handicap_left(game)
+            if left:
+                head += f" · 让子还剩 {left} 手"
+            elif game.extra_turns or game.skip_ai_once:
+                head += " · 让手中"
         if game.last_move:
             head += " · 最后 " + coord_label(game.size, *game.last_move)
         return f"{note} · {head}" if note else head
@@ -1333,7 +1438,9 @@ class GomokuPlugin(Star):
             "直接跟我说“陪我下一局五子棋”，我会判断要不要开局，你执黑先手。\n"
             "也可以发 /五子棋 开始，或直接说坐标。\n"
             "落子：H8、8,8、8 8，或者“我下 H8”\n"
-            "悔棋：说“悔棋”\n"
+            "让子：开局时说“让我四子”，你先连下 4 手，我第 5 手才动（0-4）\n"
+            "让一手：局中说“让一手”，你连下两手，我隔一手才应\n"
+            "悔棋：说“悔棋”，一局只能悔一次\n"
             "认输：说“认输”或“不玩了”\n"
             "看盘：说“棋盘”\n"
             "重开：说“重开”\n"
@@ -1342,9 +1449,28 @@ class GomokuPlugin(Star):
             f"棋盘 {self.size} 路，列 A–{last_column}，行 1–{self.size}。"
         )
 
-    def _render_path(self, key):
+    def _render_path(self, key, unique=False):
         digest = hashlib.md5(key.encode("utf-8")).hexdigest()
+        if unique:
+            # 唯一文件名：平台/客户端按文件名缓存时，固定名会导致棋盘图不刷新
+            return self.board_dir / f"{digest}_{int(time.time())}_{uuid.uuid4().hex[:6]}.png"
         return self.board_dir / f"{digest}.png"
+
+    def _prune_boards(self, keep=40):
+        """只留最近渲染的若干张棋盘图，避免目录无限膨胀。"""
+        try:
+            files = sorted(
+                self.board_dir.glob("*.png"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return
+        for path in files[keep:]:
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
     def _purge_expired(self):
         if self.idle_timeout <= 0:
@@ -1360,7 +1486,9 @@ class GomokuPlugin(Star):
                 self._finish_game(game, "draw", "超时", "太久没下，棋局超时了")
             self.games.pop(key, None)
             try:
-                self._render_path(key).unlink(missing_ok=True)
+                digest = hashlib.md5(key.encode("utf-8")).hexdigest()
+                for stale in self.board_dir.glob(f"{digest}*.png"):
+                    stale.unlink(missing_ok=True)
             except OSError:
                 pass
 
