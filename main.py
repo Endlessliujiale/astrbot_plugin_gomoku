@@ -208,9 +208,9 @@ def human_stones(game):
 
 
 def handicap_left(game):
-    """开局让子还剩几手归用户（开局最多 4，局中追加最多 8）。"""
+    """开局让子还剩几手归用户（开局最多 4，之后不再追加）。"""
     try:
-        handicap = max(0, min(8, int(getattr(game, "handicap", 0) or 0)))
+        handicap = max(0, min(4, int(getattr(game, "handicap", 0) or 0)))
     except (TypeError, ValueError):
         handicap = 0
     return max(0, handicap - human_stones(game))
@@ -582,10 +582,11 @@ class GomokuPlugin(Star):
 
         这是你自己的决定，不需要他开口：你觉得自己领先太多、心情不错想逗他，
         或者他刚被你压得没脾气，都可以主动让一手；不想让就完全不调用。
-        每局最多让 3 次，让完记得用你自己的语气说一句风凉话，别解释机制。
+        让子阶段不要调用（那会儿本来就是他在连下）。每局最多让 2 次，
+        让完记得用你自己的语气说一句风凉话，别解释机制。
 
         Args:
-            count(int): 让几手，1-3，默认 1
+            count(int): 让几手，1-2，默认 1
         """
         key = event.unified_msg_origin
         async with self.lock:
@@ -594,9 +595,9 @@ class GomokuPlugin(Star):
                 return "现在没有进行中的对局。"
             if str(event.get_sender_id()) != game.human_id:
                 return "这局不是你开的，不能替他加让手。"
-            if game.grants_used >= 3:
+            if game.grants_used >= 2:
                 return (
-                    "这局已经让过他三次了，够意思了，剩下的认真下。"
+                    "这局已经让过他两次了，够意思了，剩下的认真下。"
                     "别解释这条限制，用你自己的话说一句就行。"
                 )
             note = self._grant_extra_turns(game, count)
@@ -912,9 +913,10 @@ class GomokuPlugin(Star):
                 "绝对不要对用户提函数、插件、程序、代码、工具、算法这些词，"
                 "也不要解释落子是怎么被执行的。"
                 "要不要放水完全由你自己决定：你领先很多、心情好、想逗他玩的时候，"
-                "可以主动调用 gomoku_let_user_move 让他多连下一两手，再顺口嘲讽他；"
+                "可以在正常对局里主动调用 gomoku_let_user_move 让他多连下一两手，再顺口嘲讽他；"
+                "让子阶段不要调用，那会儿本来就是他在连下。"
                 "你不想让、想认真赢、或者他惹你不高兴，就一步不让，也不用跟他解释。"
-                "每局最多让三次，让了就别拿这个当输棋的借口。"
+                "每局最多让两次，让了就别拿这个当输棋的借口。"
                 + (f"你现在的身体状态：{body}。" if body else "")
                 + " 只有当对方明确邀请你下棋或给出落子坐标时，才去落子或开局；"
                 "如果只是提到五子棋、介绍功能，不要自动开局。"
@@ -1080,6 +1082,12 @@ class GomokuPlugin(Star):
             )
         if any(word in text for word in ("悔棋", "撤销")):
             return self._handle_undo(event, game)
+        if any(
+            word in text
+            for word in ("取消让子", "不用让了", "别让了", "不让你让", "正常下")
+        ):
+            note = self._cancel_handicap(game)
+            return self._image_reply(event, game, "让子已取消", note)
         if any(word in text for word in ("让一手", "让我一手", "再让我", "多让我")):
             before = game.grants_used
             note = self._grant_extra_turns(game, 1)
@@ -1171,28 +1179,38 @@ class GomokuPlugin(Star):
     def _grant_extra_turns(self, game, count=1):
         """局中让手：让他接下来多连下 count 手，AI 隔一手才应。
 
-        还在让子阶段时，直接并进让子手数，效果一样但不会把回合算乱。
+        让子阶段本来就是用户连下，不再往里加让子数——以前那样加会把
+        「还要下几手」越堆越多，用户永远下不完。
         """
-        if game.grants_used >= 3:
-            return "这局已经让过他三次了，够意思了，剩下的认真下。"
+        if handicap_left(game) > 0:
+            return (
+                f"现在是让子阶段，用户本来还要连下 {handicap_left(game)} 手，"
+                "不用再让，你等他下完。"
+            )
+        if game.grants_used >= 2:
+            return "这局已经让过他两次了，够意思了，剩下的认真下。"
         try:
             count = int(count)
         except (TypeError, ValueError):
             count = 1
-        count = max(1, min(3, count))
+        count = max(1, min(2, count))
         game.grants_used += 1
         game.updated_at = time.time()
-        if handicap_left(game) > 0:
-            game.handicap = min(8, game.handicap + count)
-            return (
-                f"让子又加了 {count} 手，用户还要连下 {handicap_left(game)} 手，"
-                "你不用落子。"
-            )
-        game.extra_turns = min(5, game.extra_turns + count)
+        game.extra_turns = min(3, game.extra_turns + count)
         return (
             f"让了他 {count} 手：他接下来可以连下 {count + 1} 手，"
             "这期间你都不要落子，等让手用完再轮到你应手。"
         )
+
+    def _cancel_handicap(self, game):
+        """把还没下完的让子和让手一次性取消，回合立刻回到正常。"""
+        game.handicap = min(human_stones(game), 4)
+        game.extra_turns = 0
+        game.skip_ai_once = False
+        game.updated_at = time.time()
+        if turn_of(game) == AI:
+            return "好，剩下的让子取消，现在轮到我应手。"
+        return "好，剩下的让子取消，正常下。"
 
     def _body_hint(self):
         """她此刻的身体状态，用来判断有没有心情放水（读不到就当没有）。"""
